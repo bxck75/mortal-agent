@@ -571,8 +571,7 @@ def model_download(url: str, output: str, force: bool):
                 # Replace model_path
                 import re
                 new_content = re.sub(
-                    r'model_path:\s*["\']?[^"\'
-]+["\']?',
+                    r'model_path:\s*["\']?[^"\'\n]+["\']?',
                     f'model_path: "{model_path}"',
                     config_content
                 )
