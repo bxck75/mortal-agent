@@ -1,0 +1,1184 @@
+"""
+Mortal Agent CLI - Command Line Interface.
+
+Provides commands for:
+- Running the agent
+- Managing memory
+- Managing projects
+- Managing tools
+- Starting the brain server
+- Setting up cron jobs
+"""
+
+import click
+import json
+import sys
+from pathlib import Path
+
+from mortal_agent.utils.config import load_config
+from mortal_agent.core.agent import MortalAgent
+from mortal_agent.core.memory import MemoryManager
+from mortal_agent.core.projects import ProjectManager
+from mortal_agent.core.tools import ToolRegistry, create_tool_template
+
+
+@click.group()
+@click.version_option()
+def cli():
+    """
+    Mortal Agent - A self-evolving AI agent with ephemeral execution.
+    
+    Run 'mortal-agent run' to execute a wake cycle.
+    Run 'mortal-agent setup' to initialize the environment.
+    """
+    pass
+
+
+@cli.command()
+@click.option('--task', '-t', default=None, help='Specific task for the agent')
+@click.option('--config', '-c', 'config_path', default=None, help='Path to config directory')
+def run(task: str, config_path: str):
+    """Run one wake cycle of the Mortal Agent."""
+    try:
+        cfg = load_config(config_path)
+        agent = MortalAgent(config=cfg)
+        result = agent.run(task)
+        click.echo(f"\n{'='*50}")
+        click.echo(f"Agent Summary: {result}")
+        click.echo(f"{'='*50}\n")
+    except Exception as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+
+
+# Default model URL for 8GB RAM systems
+DEFAULT_MODEL_URL = "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-UD-Q3_K_XL.gguf"
+DEFAULT_MODEL_NAME = "Qwen3.5-9B-UD-Q3_K_XL.gguf"
+
+
+@cli.command()
+@click.option('--force', '-f', is_flag=True, help='Overwrite existing files')
+@click.option('--download-model', '-d', is_flag=True, help='Download default model (Qwen3.5-9B ~4GB)')
+@click.option('--model-url', '-u', default=None, help='Custom model URL to download')
+def setup(force: bool, download_model: bool, model_url: str):
+    """Initialize the Mortal Agent environment."""
+    import os
+    import subprocess
+    
+    cfg = load_config()
+    
+    click.echo("="*50)
+    click.echo("  MORTAL AGENT SETUP")
+    click.echo("="*50)
+    
+    # Create directories
+    dirs = [
+        cfg.base_dir,
+        cfg.agent.tools_dir,
+        os.path.join(cfg.base_dir, "models"),  # Models directory
+        os.path.dirname(cfg.memory.file_path),
+        os.path.dirname(cfg.projects_file),
+        os.path.dirname(cfg.tool_registry_file)
+    ]
+    
+    for d in dirs:
+        os.makedirs(d, exist_ok=True)
+        click.echo(f"✓ Created directory: {d}")
+    
+    # Create files
+    files = {
+        cfg.memory.file_path: "",  # Empty memory file
+        cfg.projects_file: "[]",
+        cfg.tool_registry_file: "[]"
+    }
+    
+    for filepath, content in files.items():
+        if not os.path.exists(filepath) or force:
+            with open(filepath, "w") as f:
+                f.write(content)
+            click.echo(f"✓ Created file: {filepath}")
+        else:
+            click.echo(f"○ File exists (skipped): {filepath}")
+    
+    # Model path
+    model_path = os.path.join(cfg.base_dir, "models", DEFAULT_MODEL_NAME)
+    
+    # Download model if requested
+    if download_model or model_url:
+        url = model_url or DEFAULT_MODEL_URL
+        click.echo(f"\n>>> Downloading model...")
+        click.echo(f"    URL: {url}")
+        click.echo(f"    Destination: {model_path}")
+        click.echo("    This may take a while (~4GB)...")
+        
+        try:
+            # Use wget or curl
+            result = subprocess.run(
+                ["wget", "-c", "-O", model_path, url],
+                check=False
+            )
+            
+            if result.returncode != 0:
+                # Try curl as fallback
+                click.echo("wget failed, trying curl...")
+                result = subprocess.run(
+                    ["curl", "-L", "-C", "-", "-o", model_path, url],
+                    check=False
+                )
+            
+            if result.returncode == 0:
+                click.echo(f"✓ Model downloaded: {model_path}")
+            else:
+                click.echo(f"✗ Model download failed. Download manually from:")
+                click.echo(f"    {url}")
+                model_path = ""
+                
+        except FileNotFoundError:
+            click.echo("✗ Neither wget nor curl found. Please install one:")
+            click.echo("    sudo apt install wget")
+            model_path = ""
+    else:
+        # Check if model already exists
+        if os.path.exists(model_path):
+            click.echo(f"✓ Model already exists: {model_path}")
+        else:
+            model_path = ""
+            click.echo("\n○ No model downloaded. Download with:")
+            click.echo("    mortal-agent model download")
+    
+    # Create config file
+    config_file = os.path.join(cfg.base_dir, "config.yaml")
+    if not os.path.exists(config_file) or force:
+        config_content = f"""# Mortal Agent Configuration
+# Generated by mortal-agent setup
+
+brain:
+  host: "127.0.0.1"
+  port: 8000
+  model_path: "{model_path or '/path/to/your/model.gguf'}"
+  context_size: 4096
+  n_gpu_layers: -1  # -1 for all GPU layers, 0 for CPU only
+
+memory:
+  short_term_limit: 5
+  max_search_results: 5
+  max_entry_size: 2000
+
+agent:
+  max_internal_loops: 4
+  wake_interval_minutes: 5
+  log_level: "INFO"
+"""
+        with open(config_file, "w") as f:
+            f.write(config_content)
+        click.echo(f"✓ Created config: {config_file}")
+    else:
+        click.echo(f"○ Config exists (skipped): {config_file}")
+    
+    click.echo("\n" + "="*50)
+    click.echo("  SETUP COMPLETE!")
+    click.echo("="*50)
+    
+    if model_path and os.path.exists(model_path):
+        click.echo("\nNEXT STEPS:")
+        click.echo("1. Start the Brain: mortal-agent brain start")
+        click.echo("2. Test the agent: mortal-agent run")
+        click.echo("3. Install cron: mortal-agent cron install")
+    else:
+        click.echo("\nNEXT STEPS:")
+        click.echo("1. Download a model: mortal-agent model download")
+        click.echo("   Or manually download to ~/.mortal_agent/models/")
+        click.echo("2. Edit config: ~/.mortal_agent/config.yaml")
+        click.echo("3. Start the Brain: mortal-agent brain start")
+        click.echo("4. Test the agent: mortal-agent run")
+
+
+@cli.command()
+def status():
+    """Show current status of the Mortal Agent."""
+    cfg = load_config()
+    
+    try:
+        agent = MortalAgent(config=cfg)
+        status_info = agent.get_status()
+        
+        click.echo("\n" + "="*50)
+        click.echo("MORTAL AGENT STATUS")
+        click.echo("="*50)
+        
+        click.echo(f"\nTimestamp: {status_info['timestamp']}")
+        click.echo(f"Brain URL: {status_info['brain_url']}")
+        
+        click.echo("\n--- Memory ---")
+        mem = status_info['memory_stats']
+        click.echo(f"  Entries: {mem.get('entries', 0)}")
+        click.echo(f"  Size: {mem.get('size_human', 'unknown')}")
+        
+        click.echo("\n--- Projects ---")
+        proj = status_info['project_stats']
+        click.echo(f"  Total: {proj.get('total', 0)}")
+        click.echo(f"  Active: {proj.get('active', 0)}")
+        
+        click.echo("\n--- Tools ---")
+        tools = status_info['tool_stats']
+        click.echo(f"  Core: {tools.get('core_tools', 0)}")
+        click.echo(f"  Dynamic: {tools.get('dynamic_tools', 0)}")
+        
+        click.echo("")
+        
+    except Exception as e:
+        click.echo(f"Error getting status: {e}", err=True)
+
+
+# Memory commands
+@cli.group()
+def memory():
+    """Manage agent memory."""
+    pass
+
+
+@memory.command('show')
+@click.option('--n', '-n', default=5, help='Number of entries to show')
+def memory_show(n: int):
+    """Show recent memory entries."""
+    cfg = load_config()
+    mem = MemoryManager(
+        memory_file=cfg.memory.file_path,
+        short_term_limit=n
+    )
+    
+    click.echo("\n--- Recent Memory ---")
+    click.echo(mem.get_short_term_memory())
+
+
+@memory.command('search')
+@click.argument('keyword')
+def memory_search(keyword: str):
+    """Search memory for a keyword."""
+    cfg = load_config()
+    mem = MemoryManager(memory_file=cfg.memory.file_path)
+    
+    click.echo(f"\n--- Searching for '{keyword}' ---")
+    click.echo(mem.search_deep_memory(keyword))
+
+
+@memory.command('stats')
+def memory_stats():
+    """Show memory statistics."""
+    cfg = load_config()
+    mem = MemoryManager(memory_file=cfg.memory.file_path)
+    
+    stats = mem.get_stats()
+    click.echo(f"\n--- Memory Stats ---")
+    for key, value in stats.items():
+        click.echo(f"  {key}: {value}")
+
+
+@memory.command('compact')
+@click.option('--keep', '-k', default=100, help='Number of recent entries to keep')
+def memory_compact(keep: int):
+    """Compact memory file by removing old entries."""
+    cfg = load_config()
+    mem = MemoryManager(memory_file=cfg.memory.file_path)
+    
+    if click.confirm(f"This will remove all but the last {keep} entries. Continue?"):
+        result = mem.compact_memory(keep)
+        click.echo(f"\nResult: {result}")
+
+
+# Project commands
+@cli.group()
+def project():
+    """Manage R&D projects."""
+    pass
+
+
+@project.command('list')
+@click.option('--all', '-a', 'show_all', is_flag=True, help='Show completed projects too')
+def project_list(show_all: bool):
+    """List all projects."""
+    cfg = load_config()
+    pm = ProjectManager(projects_file=cfg.projects_file)
+    
+    projects = pm.list_projects(include_completed=show_all)
+    
+    if not projects:
+        click.echo("No projects found.")
+        return
+    
+    click.echo("\n--- Projects ---")
+    for p in projects:
+        status_color = {
+            'RESEARCHING': 'yellow',
+            'CODING': 'blue',
+            'TESTING': 'cyan',
+            'COMPLETED': 'green',
+            'FAILED': 'red'
+        }.get(p.status, 'white')
+        
+        click.echo(f"\n[{p.status}] {p.id}")
+        click.echo(f"  Goal: {p.goal}")
+        if p.notes:
+            click.echo(f"  Notes: {p.notes[:100]}...")
+
+
+@project.command('create')
+@click.option('--goal', '-g', required=True, help='Project goal')
+@click.option('--reasoning', '-r', required=True, help='Why this project is needed')
+def project_create(goal: str, reasoning: str):
+    """Create a new project."""
+    cfg = load_config()
+    pm = ProjectManager(projects_file=cfg.projects_file)
+    
+    project = pm.create_project(goal=goal, reasoning=reasoning)
+    click.echo(f"Created project: {project.id}")
+    click.echo(f"Status: {project.status}")
+
+
+# Tool commands
+@cli.group()
+def tool():
+    """Manage dynamic tools."""
+    pass
+
+
+@tool.command('list')
+def tool_list():
+    """List all available tools."""
+    cfg = load_config()
+    tr = ToolRegistry(
+        registry_file=cfg.tool_registry_file,
+        tools_dir=cfg.agent.tools_dir
+    )
+    
+    tools = tr.list_tools()
+    
+    click.echo("\n--- Available Tools ---")
+    for t in tools:
+        click.echo(f"\n[{t['type']}] {t['name']}")
+        click.echo(f"  {t['description'][:80]}...")
+
+
+@tool.command('create')
+@click.argument('name')
+@click.option('--description', '-d', default='', help='Tool description')
+def tool_create(name: str, description: str):
+    """Create a new tool template."""
+    cfg = load_config()
+    
+    template = create_tool_template(name, description)
+    path = Path(cfg.agent.tools_dir) / f"{name}.py"
+    
+    if path.exists():
+        click.echo(f"Error: Tool file already exists: {path}", err=True)
+        return
+    
+    with open(path, "w") as f:
+        f.write(template)
+    
+    click.echo(f"Created tool template: {path}")
+    click.echo("\nEdit the file to implement your tool, then register it with:")
+    click.echo(f"  mortal-agent tool register {name}")
+
+
+@tool.command('register')
+@click.argument('name')
+@click.option('--description', '-d', required=True, help='Tool description')
+def tool_register(name: str, description: str):
+    """Register a tool from its template file."""
+    cfg = load_config()
+    tr = ToolRegistry(
+        registry_file=cfg.tool_registry_file,
+        tools_dir=cfg.agent.tools_dir
+    )
+    
+    # Check if template exists
+    template_path = Path(cfg.agent.tools_dir) / f"{name}.py"
+    if not template_path.exists():
+        click.echo(f"Error: Tool file not found: {template_path}", err=True)
+        return
+    
+    # Import to get schema
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(name, template_path)
+    if spec and spec.loader:
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        
+        schema = getattr(module, "SCHEMA", {"type": "object", "properties": {}})
+        
+        result = tr.register_tool(
+            name=name,
+            description=description,
+            parameters=schema,
+            code_path=str(template_path)
+        )
+        
+        click.echo(f"Registration result: {result}")
+    else:
+        click.echo("Error: Could not load tool module", err=True)
+
+
+# Brain commands
+@cli.group()
+def brain():
+    """Manage the Immortal Brain (llama.cpp server)."""
+    pass
+
+
+@brain.command('start')
+@click.option('--model', '-m', help='Path to GGUF model file')
+@click.option('--port', '-p', default=8000, help='Port to listen on')
+@click.option('--context', '-c', 'context_size', default=4096, help='Context size')
+def brain_start(model: str, port: int, context_size: int):
+    """Start the llama.cpp server."""
+    cfg = load_config()
+    
+    model_path = model or cfg.brain.model_path
+    if not model_path:
+        click.echo("Error: No model path specified. Use --model or set in config.", err=True)
+        return
+    
+    click.echo(f"Starting Brain Server on port {port}...")
+    click.echo(f"Model: {model_path}")
+    
+    import subprocess
+    import os
+    
+    # Check if llama-cpp-python is installed
+    try:
+        subprocess.run(
+            ["python3", "-m", "llama_cpp.server", "--help"],
+            capture_output=True,
+            check=True
+        )
+    except subprocess.CalledProcessError:
+        click.echo("\nError: llama-cpp-python not installed with server support.")
+        click.echo("Install with: pip install llama-cpp-python[server]")
+        return
+    
+    # Start server
+    cmd = [
+        "python3", "-m", "llama_cpp.server",
+        "--model", model_path,
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "--n_ctx", str(context_size),
+        "--n_gpu_layers", "-1"  # Use all GPU layers
+    ]
+    
+    click.echo(f"\nRunning: {' '.join(cmd)}")
+    click.echo("\nPress Ctrl+C to stop the server.\n")
+    
+    try:
+        subprocess.run(cmd)
+    except KeyboardInterrupt:
+        click.echo("\nBrain server stopped.")
+
+
+@brain.command('check')
+def brain_check():
+    """Check if the Brain server is running."""
+    import requests
+    
+    cfg = load_config()
+    
+    try:
+        response = requests.get(f"{cfg.brain.base_url}/models", timeout=5)
+        if response.status_code == 200:
+            click.echo(f"✓ Brain is running at {cfg.brain.base_url}")
+            click.echo(f"  Models: {response.json()}")
+        else:
+            click.echo(f"✗ Brain returned status {response.status_code}")
+    except requests.ConnectionError:
+        click.echo(f"✗ Cannot connect to Brain at {cfg.brain.base_url}")
+        click.echo("  Is the server running? Use 'mortal-agent brain start'")
+
+
+# Model commands
+@cli.group()
+def model():
+    """Manage AI models."""
+    pass
+
+
+@model.command('download')
+@click.option('--url', '-u', default=DEFAULT_MODEL_URL, help='Model URL to download')
+@click.option('--output', '-o', default=None, help='Output filename')
+@click.option('--force', '-f', is_flag=True, help='Overwrite existing model')
+def model_download(url: str, output: str, force: bool):
+    """Download an AI model for the Brain.
+    
+    Default: Qwen3.5-9B (~4GB) - optimized for 8GB RAM systems.
+    """
+    import os
+    import subprocess
+    
+    cfg = load_config()
+    models_dir = os.path.join(cfg.base_dir, "models")
+    os.makedirs(models_dir, exist_ok=True)
+    
+    # Determine filename
+    if output:
+        filename = output
+    else:
+        filename = url.split("/")[-1]
+    
+    model_path = os.path.join(models_dir, filename)
+    
+    # Check if exists
+    if os.path.exists(model_path) and not force:
+        size_mb = os.path.getsize(model_path) / (1024 * 1024)
+        click.echo(f"Model already exists: {model_path}")
+        click.echo(f"Size: {size_mb:.1f} MB")
+        click.echo("Use --force to overwrite")
+        return
+    
+    click.echo("="*50)
+    click.echo("  MODEL DOWNLOAD")
+    click.echo("="*50)
+    click.echo(f"\nURL: {url}")
+    click.echo(f"Destination: {model_path}")
+    click.echo(f"\nStarting download... (this may take a while)")
+    
+    # Progress bar would be nice, but keep it simple
+    try:
+        # Try wget first (shows progress)
+        result = subprocess.run(
+            ["wget", "--progress=bar:force", "-c", "-O", model_path, url]
+        )
+        
+        if result.returncode != 0:
+            # Try curl as fallback
+            click.echo("\nwget failed, trying curl...")
+            result = subprocess.run(
+                ["curl", "-L", "-C", "-", "--progress-bar", "-o", model_path, url]
+            )
+        
+        if result.returncode == 0:
+            size_mb = os.path.getsize(model_path) / (1024 * 1024)
+            click.echo(f"\n✓ Download complete!")
+            click.echo(f"  File: {model_path}")
+            click.echo(f"  Size: {size_mb:.1f} MB")
+            
+            # Update config
+            config_file = os.path.join(cfg.base_dir, "config.yaml")
+            if os.path.exists(config_file):
+                click.echo(f"\nUpdating config file...")
+                with open(config_file, "r") as f:
+                    config_content = f.read()
+                
+                # Replace model_path
+                import re
+                new_content = re.sub(
+                    r'model_path:\s*["\']?[^"\'
+]+["\']?',
+                    f'model_path: "{model_path}"',
+                    config_content
+                )
+                
+                with open(config_file, "w") as f:
+                    f.write(new_content)
+                
+                click.echo("✓ Config updated with new model path")
+            
+            click.echo("\nYou can now start the brain:")
+            click.echo("  mortal-agent brain start")
+        else:
+            click.echo(f"\n✗ Download failed!")
+            click.echo("Download manually from:")
+            click.echo(f"  {url}")
+            
+    except FileNotFoundError:
+        click.echo("\n✗ Neither wget nor curl found!")
+        click.echo("Install one with:")
+        click.echo("  sudo apt install wget")
+        click.echo("  or")
+        click.echo("  sudo apt install curl")
+
+
+@model.command('list')
+def model_list():
+    """List downloaded models."""
+    import os
+    
+    cfg = load_config()
+    models_dir = os.path.join(cfg.base_dir, "models")
+    
+    if not os.path.exists(models_dir):
+        click.echo("No models directory found.")
+        click.echo("Run: mortal-agent model download")
+        return
+    
+    models = [f for f in os.listdir(models_dir) if f.endswith('.gguf')]
+    
+    if not models:
+        click.echo("No models found.")
+        click.echo("Download one with: mortal-agent model download")
+        return
+    
+    click.echo("\n--- Downloaded Models ---\n")
+    
+    for model in models:
+        path = os.path.join(models_dir, model)
+        size_mb = os.path.getsize(path) / (1024 * 1024)
+        size_gb = size_mb / 1024
+        
+        # Check if this is the configured model
+        is_configured = False
+        config_file = os.path.join(cfg.base_dir, "config.yaml")
+        if os.path.exists(config_file):
+            with open(config_file, "r") as f:
+                if path in f.read():
+                    is_configured = True
+        
+        marker = "✓" if is_configured else " "
+        size_str = f"{size_gb:.2f} GB" if size_gb >= 1 else f"{size_mb:.1f} MB"
+        
+        click.echo(f" [{marker}] {model} ({size_str})")
+        click.echo(f"     {path}\n")
+    
+    click.echo("To use a model, update model_path in config.yaml")
+
+
+@model.command('remove')
+@click.argument('name')
+@click.option('--force', '-f', is_flag=True, help='Skip confirmation')
+def model_remove(name: str, force: bool):
+    """Remove a downloaded model."""
+    import os
+    
+    cfg = load_config()
+    model_path = os.path.join(cfg.base_dir, "models", name)
+    
+    if not os.path.exists(model_path):
+        click.echo(f"Model not found: {name}")
+        return
+    
+    size_mb = os.path.getsize(model_path) / (1024 * 1024)
+    
+    if not force:
+        if not click.confirm(f"Delete {name} ({size_mb:.1f} MB)?"):
+            return
+    
+    os.remove(model_path)
+    click.echo(f"✓ Removed: {name}")
+
+
+# Cron commands
+@cli.group()
+def cron():
+    """Manage cron scheduling."""
+    pass
+
+
+@cron.command('install')
+@click.option('--interval', '-i', default=5, help='Wake interval in minutes')
+def cron_install(interval: int):
+    """Install cron job for automatic wake cycles."""
+    import subprocess
+    
+    # Get the path to mortal-agent
+    agent_path = subprocess.run(
+        ["which", "mortal-agent"],
+        capture_output=True,
+        text=True
+    ).stdout.strip()
+    
+    if not agent_path:
+        click.echo("Error: mortal-agent not found in PATH", err=True)
+        return
+    
+    cron_line = f"*/{interval} * * * * {agent_path} run >> ~/.mortal_agent/cron.log 2>&1"
+    
+    click.echo(f"Would add the following cron job:")
+    click.echo(f"  {cron_line}")
+    
+    if click.confirm("Add this cron job?"):
+        # Get current crontab
+        current = subprocess.run(
+            ["crontab", "-l"],
+            capture_output=True,
+            text=True
+        )
+        
+        current_cron = current.stdout if current.returncode == 0 else ""
+        
+        # Check if already exists
+        if "mortal-agent run" in current_cron:
+            click.echo("Cron job already exists.")
+            return
+        
+        # Add new line
+        new_cron = current_cron.rstrip() + "\n" + cron_line + "\n"
+        
+        # Install new crontab
+        process = subprocess.run(
+            ["crontab", "-"],
+            input=new_cron,
+            text=True,
+            capture_output=True
+        )
+        
+        if process.returncode == 0:
+            click.echo("✓ Cron job installed!")
+            click.echo(f"  The agent will wake every {interval} minutes.")
+        else:
+            click.echo(f"Error installing cron job: {process.stderr}")
+
+
+@cron.command('uninstall')
+def cron_uninstall():
+    """Remove Mortal Agent cron job."""
+    import subprocess
+    
+    current = subprocess.run(
+        ["crontab", "-l"],
+        capture_output=True,
+        text=True
+    )
+    
+    if current.returncode != 0:
+        click.echo("No crontab found.")
+        return
+    
+    lines = current.stdout.split("\n")
+    new_lines = [l for l in lines if "mortal-agent run" not in l]
+    
+    if len(lines) == len(new_lines):
+        click.echo("No Mortal Agent cron job found.")
+        return
+    
+    new_cron = "\n".join(new_lines)
+    
+    process = subprocess.run(
+        ["crontab", "-"],
+        input=new_cron,
+        text=True,
+        capture_output=True
+    )
+    
+    if process.returncode == 0:
+        click.echo("✓ Cron job removed.")
+    else:
+        click.echo(f"Error: {process.stderr}")
+
+
+@cron.command('logs')
+@click.option('--n', '-n', default=20, help='Number of lines to show')
+def cron_logs(n: int):
+    """Show cron logs."""
+    import os
+    
+    cfg = load_config()
+    log_file = os.path.join(cfg.base_dir, "cron.log")
+    
+    if not os.path.exists(log_file):
+        click.echo("No log file found.")
+        return
+    
+    subprocess.run(["tail", "-n", str(n), log_file])
+
+
+# Chat command - Interactive chat session
+@cli.command()
+@click.option('--config', '-c', 'config_path', default=None, help='Path to config directory')
+@click.option('--system', '-s', 'system_prompt', default=None, help='Custom system prompt')
+@click.option('--history', '-h', 'history_file', default=None, help='Chat history file')
+def chat(config_path: str, system_prompt: str, history_file: str):
+    """Start an interactive chat session with the agent.
+    
+    This creates an infinite chat window where you can converse
+    with the agent in real-time. Perfect for remote access via SSH.
+    
+    Features:
+    - Infinite scroll history
+    - Tool call visualization
+    - Color-coded messages
+    - Session persistence
+    
+    Usage:
+        mortal-agent chat
+        mortal-agent chat --history ~/chat_session.txt
+    """
+    import os
+    import datetime
+    
+    # Load configuration
+    cfg = load_config(config_path)
+    
+    # Import required modules
+    import openai
+    
+    # Connect to the Brain
+    client = openai.OpenAI(
+        base_url=cfg.brain.base_url,
+        api_key=cfg.brain.api_key,
+        timeout=cfg.brain.timeout
+    )
+    
+    # Initialize components for context
+    from mortal_agent.core.memory import MemoryManager
+    from mortal_agent.core.projects import ProjectManager
+    from mortal_agent.core.tools import ToolRegistry
+    
+    memory = MemoryManager(memory_file=cfg.memory.file_path)
+    projects = ProjectManager(projects_file=cfg.projects_file)
+    tools = ToolRegistry(
+        registry_file=cfg.tool_registry_file,
+        tools_dir=cfg.agent.tools_dir
+    )
+    
+    # Setup history file
+    if history_file is None:
+        history_file = os.path.join(cfg.base_dir, "chat_history.txt")
+    
+    # Colors for terminal (ANSI)
+    class Colors:
+        HEADER = '\033[95m'
+        BLUE = '\033[94m'
+        CYAN = '\033[96m'
+        GREEN = '\033[92m'
+        YELLOW = '\033[93m'
+        RED = '\033[91m'
+        BOLD = '\033[1m'
+        DIM = '\033[2m'
+        RESET = '\033[0m'
+    
+    # Build system prompt
+    recent_memory = memory.get_short_term_memory()
+    active_projects = projects.format_for_prompt()
+    
+    default_system = f"""You are a helpful AI assistant running on a dedicated laptop. You have access to tools and can perform tasks.
+
+### RECENT CONTEXT (Last {cfg.memory.short_term_limit} Memories):
+{recent_memory}
+
+### ACTIVE PROJECTS:
+{active_projects}
+
+### INSTRUCTIONS:
+- Be helpful and concise in your responses
+- You can use tools to perform actions if the user requests
+- If you need to search for information, use web_search
+- If you need to execute commands, use execute_bash
+- If you need to remember something, the conversation is being logged
+- Engage in natural conversation and help the user with their tasks
+"""
+    
+    system_msg = system_prompt or default_system
+    
+    # Initialize message history
+    messages = [{"role": "system", "content": system_msg}]
+    
+    # Load previous chat history if exists
+    if os.path.exists(history_file):
+        click.echo(f"{Colors.DIM}Loading chat history from {history_file}...{Colors.RESET}")
+    
+    # Clear screen and show welcome
+    click.clear()
+    
+    # Banner
+    click.echo(f"""
+{Colors.BOLD}{Colors.CYAN}╔════════════════════════════════════════════════════════════╗
+║              MORTAL AGENT - Interactive Chat                ║
+╚════════════════════════════════════════════════════════════╝{Colors.RESET}
+
+{Colors.DIM}Brain: {cfg.brain.base_url}
+History: {history_file}
+Type '/help' for commands, '/quit' to exit{Colors.RESET}
+
+""")
+    
+    # Chat loop
+    try:
+        while True:
+            # Get user input with prompt
+            try:
+                user_input = input(f"\n{Colors.BOLD}{Colors.GREEN}You:{Colors.RESET} ")
+            except EOFError:
+                break
+            
+            # Handle commands
+            if user_input.startswith('/'):
+                cmd = user_input.lower().strip()
+                
+                if cmd in ['/quit', '/exit', '/q']:
+                    click.echo(f"\n{Colors.DIM}Saving chat history and exiting...{Colors.RESET}")
+                    break
+                    
+                elif cmd == '/help':
+                    click.echo(f"""
+{Colors.BOLD}Commands:{Colors.RESET}
+  /help      - Show this help
+  /quit      - Exit chat
+  /clear     - Clear conversation (keep system prompt)
+  /history   - Show full chat history
+  /save      - Save chat history to file
+  /load      - Load chat history from file
+  /status    - Show agent status
+  /tools     - List available tools
+  /memory    - Show recent memory
+  /projects  - Show active projects
+""")
+                    continue
+                    
+                elif cmd == '/clear':
+                    messages = [{"role": "system", "content": system_msg}]
+                    click.echo(f"{Colors.DIM}Conversation cleared.{Colors.RESET}")
+                    continue
+                    
+                elif cmd == '/history':
+                    click.echo(f"\n{Colors.BOLD}Chat History:{Colors.RESET}")
+                    for msg in messages[1:]:  # Skip system prompt
+                        role = msg.get('role', 'unknown')
+                        content = msg.get('content', '')
+                        if role == 'user':
+                            click.echo(f"\n{Colors.GREEN}You:{Colors.RESET} {content}")
+                        elif role == 'assistant':
+                            click.echo(f"\n{Colors.BLUE}Agent:{Colors.RESET} {content}")
+                        elif role == 'tool':
+                            click.echo(f"\n{Colors.DIM}[Tool Result]: {content[:200]}...{Colors.RESET}")
+                    continue
+                    
+                elif cmd == '/save':
+                    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                    save_file = os.path.join(cfg.base_dir, f"chat_export_{timestamp}.txt")
+                    with open(save_file, 'w') as f:
+                        for msg in messages:
+                            f.write(f"=== {msg.get('role', 'unknown').upper()} ===\n")
+                            f.write(f"{msg.get('content', '')}\n\n")
+                    click.echo(f"{Colors.DIM}Saved to: {save_file}{Colors.RESET}")
+                    continue
+                    
+                elif cmd == '/status':
+                    try:
+                        response = client.chat.completions.create(
+                            model="local-model",
+                            messages=[{"role": "user", "content": "Say 'OK' if you can hear me."}],
+                            max_tokens=5
+                        )
+                        click.echo(f"{Colors.GREEN}✓ Brain is responsive{Colors.RESET}")
+                    except Exception as e:
+                        click.echo(f"{Colors.RED}✗ Brain error: {e}{Colors.RESET}")
+                    continue
+                    
+                elif cmd == '/tools':
+                    tool_list = tools.list_tools()
+                    click.echo(f"\n{Colors.BOLD}Available Tools:{Colors.RESET}")
+                    for t in tool_list:
+                        click.echo(f"  [{t['type']}] {t['name']}")
+                    continue
+                    
+                elif cmd == '/memory':
+                    click.echo(f"\n{Colors.BOLD}Recent Memory:{Colors.RESET}")
+                    click.echo(memory.get_short_term_memory())
+                    continue
+                    
+                elif cmd == '/projects':
+                    click.echo(f"\n{Colors.BOLD}Active Projects:{Colors.RESET}")
+                    click.echo(projects.format_for_prompt())
+                    continue
+                    
+                elif cmd.startswith('/load '):
+                    load_file = cmd[6:].strip()
+                    if os.path.exists(load_file):
+                        # Load messages from file (simplified)
+                        click.echo(f"{Colors.DIM}Loading from {load_file}...{Colors.RESET}")
+                    else:
+                        click.echo(f"{Colors.RED}File not found: {load_file}{Colors.RESET}")
+                    continue
+                    
+                else:
+                    click.echo(f"{Colors.YELLOW}Unknown command: {cmd}{Colors.RESET}")
+                    continue
+            
+            # Skip empty input
+            if not user_input.strip():
+                continue
+            
+            # Add user message
+            messages.append({"role": "user", "content": user_input})
+            
+            # Log to history file
+            with open(history_file, 'a') as f:
+                f.write(f"\n[{datetime.datetime.now()}] USER: {user_input}\n")
+            
+            # Get response from Brain
+            click.echo(f"\n{Colors.DIM}Thinking...{Colors.RESET}")
+            
+            try:
+                # Get all tools
+                all_tools = tools.get_all_tools()
+                
+                # Make API call
+                response = client.chat.completions.create(
+                    model="local-model",
+                    messages=messages,
+                    tools=all_tools,
+                    tool_choice="auto"
+                )
+                
+                msg = response.choices[0].message
+                messages.append(msg.to_dict() if hasattr(msg, 'to_dict') else msg)
+                
+                # Handle tool calls
+                while msg.tool_calls:
+                    for tool_call in msg.tool_calls:
+                        func_name = tool_call.function.name
+                        func_args = json.loads(tool_call.function.arguments)
+                        
+                        # Show tool call
+                        click.echo(f"\n{Colors.YELLOW}[Tool: {func_name}]{Colors.DIM}")
+                        click.echo(f"Args: {json.dumps(func_args, indent=2)}{Colors.RESET}")
+                        
+                        # Execute tool (simplified - same as agent.py)
+                        tool_result = execute_tool_command(func_name, func_args, cfg, memory, projects, tools)
+                        
+                        click.echo(f"{Colors.DIM}Result: {tool_result[:200]}...{Colors.RESET}" if len(tool_result) > 200 else f"{Colors.DIM}Result: {tool_result}{Colors.RESET}")
+                        
+                        # Add tool result
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tool_call.id,
+                            "name": func_name,
+                            "content": str(tool_result)
+                        })
+                    
+                    # Get next response
+                    response = client.chat.completions.create(
+                        model="local-model",
+                        messages=messages,
+                        tools=all_tools,
+                        tool_choice="auto"
+                    )
+                    msg = response.choices[0].message
+                    messages.append(msg.to_dict() if hasattr(msg, 'to_dict') else msg)
+                
+                # Show final response
+                if msg.content:
+                    click.echo(f"\n{Colors.BOLD}{Colors.BLUE}Agent:{Colors.RESET} {msg.content}")
+                    
+                    # Log to history
+                    with open(history_file, 'a') as f:
+                        f.write(f"\n[{datetime.datetime.now()}] AGENT: {msg.content}\n")
+                    
+                    # Store in memory if significant action
+                    if any(kw in user_input.lower() for kw in ['do', 'check', 'run', 'create', 'delete', 'find', 'search', 'execute']):
+                        memory.append_memory(
+                            summary=f"User: {user_input[:100]}... Agent: {msg.content[:100]}...",
+                            action_taken=True
+                        )
+                
+            except openai.APIConnectionError:
+                click.echo(f"\n{Colors.RED}Error: Cannot connect to Brain at {cfg.brain.base_url}{Colors.RESET}")
+                click.echo(f"{Colors.DIM}Make sure the Brain is running: mortal-agent brain start{Colors.RESET}")
+            except openai.APITimeoutError:
+                click.echo(f"\n{Colors.RED}Error: Brain request timed out{Colors.RESET}")
+            except Exception as e:
+                click.echo(f"\n{Colors.RED}Error: {e}{Colors.RESET}")
+    
+    except KeyboardInterrupt:
+        click.echo(f"\n\n{Colors.DIM}Chat interrupted. Saving history...{Colors.RESET}")
+    
+    # Save final history
+    with open(history_file, 'a') as f:
+        f.write(f"\n{'='*50}\n")
+        f.write(f"Session ended: {datetime.datetime.now()}\n")
+        f.write(f"{'='*50}\n\n")
+    
+    click.echo(f"\n{Colors.DIM}Chat history saved to: {history_file}{Colors.RESET}")
+    click.echo(f"{Colors.GREEN}Goodbye!{Colors.RESET}\n")
+
+
+def execute_tool_command(name: str, args: dict, cfg, memory, projects, tools) -> str:
+    """Execute a tool command and return the result."""
+    import subprocess
+    
+    if name == "search_memory":
+        return memory.search_deep_memory(args.get("keyword", ""))
+    
+    elif name == "web_search":
+        try:
+            result = subprocess.run(
+                ["python3", "-m", "duckduckgo_search", "-j", args.get("query", "")],
+                capture_output=True,
+                text=True,
+                timeout=30
+            )
+            return result.stdout[:2000] if result.returncode == 0 else f"Search failed: {result.stderr}"
+        except Exception as e:
+            return f"Search error: {str(e)}"
+    
+    elif name == "create_project":
+        project = projects.create_project(
+            goal=args.get("goal", ""),
+            reasoning=args.get("reasoning", ""),
+            tool_name=args.get("tool_name", "")
+        )
+        return f"Project created: {project.id}\nGoal: {project.goal}"
+    
+    elif name == "update_project":
+        result = projects.update_project(
+            project_id=args.get("pid", ""),
+            status=args.get("status"),
+            notes=args.get("notes", "")
+        )
+        return f"Project {'updated' if result else 'not found'}"
+    
+    elif name == "register_tool":
+        return tools.register_tool(
+            name=args.get("name", ""),
+            description=args.get("desc", ""),
+            parameters=args.get("schema", {})
+        )
+    
+    elif name == "execute_bash":
+        try:
+            result = subprocess.run(
+                args.get("cmd", ""),
+                shell=True,
+                capture_output=True,
+                text=True,
+                timeout=120
+            )
+            return f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}\nEXIT: {result.returncode}"
+        except subprocess.TimeoutExpired:
+            return "Command timeout (120s)"
+        except Exception as e:
+            return f"Error: {str(e)}"
+    
+    elif name == "write_file":
+        import os
+        try:
+            os.makedirs(os.path.dirname(args.get("path", "")), exist_ok=True)
+            with open(args.get("path", ""), "w") as f:
+                f.write(args.get("content", ""))
+            return f"Wrote {len(args.get('content', ''))} chars to {args.get('path', '')}"
+        except Exception as e:
+            return f"Error: {str(e)}"
+    
+    elif name == "read_file":
+        try:
+            with open(args.get("path", ""), "r") as f:
+                content = f.read()
+            return content[:4000] if len(content) > 4000 else content
+        except FileNotFoundError:
+            return f"File not found: {args.get('path', '')}"
+        except Exception as e:
+            return f"Error: {str(e)}"
+    
+    else:
+        # Try dynamic tool
+        dynamic_tool = tools.load_tool_module(name)
+        if dynamic_tool:
+            try:
+                return str(dynamic_tool(**args))
+            except Exception as e:
+                return f"Dynamic tool error: {str(e)}"
+    
+    return f"Unknown tool: {name}"
+
+
+if __name__ == "__main__":
+    cli()

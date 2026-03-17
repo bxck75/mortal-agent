@@ -1,0 +1,16 @@
+[Unit]
+Description=Mortal Agent Wake Timer
+Documentation=https://github.com/yourusername/mortal-agent
+
+[Timer]
+# Wake every 5 minutes
+OnCalendar=*:0/5
+
+# Run immediately if missed (e.g., system was off)
+Persistent=true
+
+# Randomize start by up to 1 minute to avoid spikes
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,34 @@
+# Mortal Agent Configuration
+# Copy this file to ~/.mortal_agent/config.yaml and customize
+
+brain:
+  # The Immortal Brain (llama.cpp server) settings
+  host: "127.0.0.1"
+  port: 8000
+  model_path: "/path/to/your/model.gguf"  # REQUIRED: Set this to your GGUF model path
+  context_size: 4096
+  n_gpu_layers: -1  # -1 for all GPU layers, 0 for CPU only
+  api_key: "not-needed"  # llama.cpp doesn't require a real key
+  timeout: 120  # API timeout in seconds
+
+memory:
+  # Memory system settings
+  # file_path is auto-set to ~/.mortal_agent/memory.jsonl if not specified
+  short_term_limit: 5  # Number of recent memories to inject into prompt
+  max_search_results: 5  # Maximum results for deep memory search
+  max_entry_size: 2000  # Truncate entries to this size (save tokens)
+
+agent:
+  # Agent behavior settings
+  max_internal_loops: 4  # Maximum tool call loops per wake cycle
+  wake_interval_minutes: 5  # Recommended cron interval
+  log_level: "INFO"  # DEBUG, INFO, WARNING, ERROR
+  # tools_dir is auto-set to ~/.mortal_agent/tools if not specified
+
+# Base directory for all agent data
+# Default: ~/.mortal_agent
+base_dir: ""
+
+# Custom paths (optional - auto-derived from base_dir)
+# projects_file: ""
+# tool_registry_file: ""

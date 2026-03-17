@@ -1,0 +1,23 @@
+[Unit]
+Description=Mortal Agent Wake Cycle
+Documentation=https://github.com/yourusername/mortal-agent
+After=mortal-brain.service network.target
+
+[Service]
+Type=oneshot
+User=%USER%
+Group=%USER%
+WorkingDirectory=%HOME%/.mortal_agent
+
+# Run the agent
+ExecStart=%BIN_PATH%/mortal-agent run
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+
+# Timeout (agent should complete within 2 minutes)
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target
