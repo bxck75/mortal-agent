@@ -18,7 +18,7 @@ setup(
     description="Self-evolving AI agent with ephemeral execution - designed for minimal hardware",
     long_description=open("README.md").read(),
     long_description_content_type="text/markdown",
-    url="https://github.com/bxck75/mortal-agent",
+    url="https://github.com/bxck75/mortal-agent-v2",
     packages=find_packages(),
     classifiers=[
         "Development Status :: 3 - Alpha",
